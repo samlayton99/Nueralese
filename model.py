@@ -4,11 +4,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import LlamaConfig, LlamaModel
 
-# TODO:
-# - move pack indices out of the attention block and into the encoder
-# test out encoder
-# configure quantizer
-# make custom decoder layer
+# NOTE: Automatically assumes bidirectional attention in the final layer
+# NOTE: Kernels are not optimized at all
+# NOTE: Variable query injection is set up in a broken way
+# NOTE: A full attention mask is being materialized
+
+# TODO: Fix the quantization initialization
+
 
 
 ######################################################################
@@ -43,6 +45,26 @@ def make_llama_override_mask(padding_mask: torch.Tensor, attn2d: torch.Tensor | 
     bias.masked_fill_(pad.view(B, 1, S, 1), neg_inf)
 
     return bias
+
+
+@torch.no_grad()
+def make_query_key_padding_mask(query_mask, key_mask, dtype = torch.float32) -> torch.Tensor:
+    """
+    Make an additive attention mask for bidirectional attention.
+
+    Inputs:
+      query_mask: (B, Q) with 1=real, 0=pad
+      key_mask:   (B, S) with 1=real, 0=pad
+
+    Output:
+      (B, 1, Q, S) with 0 for allowed positions and -inf where either side is pad.
+    """
+    pad = (query_mask == 0).unsqueeze(2) | (key_mask == 0).unsqueeze(1)  # (B, Q, S)
+    pad = pad.unsqueeze(1)                                                # (B, 1, Q, S)
+
+    mask = torch.zeros(pad.shape, dtype=dtype, device=query_mask.device)
+    return mask.masked_fill(pad, -torch.inf)
+
 
 
 @torch.no_grad()
@@ -132,6 +154,16 @@ def insert_queries_frequency(tokens: torch.Tensor,
 ######################################################################
 ######################### Helper Classes #############################
 ######################################################################
+class QuantizerConfig:
+    """
+    Configuration for the IdeaRVQ quantizer.
+    """
+    def __init__(self, codebook_size, num_quantizers, decay, eps):
+        self.codebook_size = codebook_size
+        self.num_quantizers = num_quantizers
+        self.decay = decay
+        self.eps = eps
+
 
 class RMSNorm(nn.Module):
     def __init__(self, dim, eps=1e-6):
@@ -235,6 +267,8 @@ class GroupedQAttentionBlock(nn.Module):
         # Initialize the FFN layers
         self.ffn  = SwiGLU(d_model, hidden_mult=ffn_mult, bias=linear_bias)
 
+
+    @torch.no_grad()
     def _pack_indices(self, mask: torch.Tensor):
         """
         Given mask (B,S) True=keep, produce:
@@ -268,7 +302,8 @@ class GroupedQAttentionBlock(nn.Module):
         idx_map = idx_map.clamp_min(0)
         return idx_map, pad_mask, lengths, L_max
 
-    def forward(self, x, q_mask, attn_mask):
+
+    def forward(self, x, q_mask, attn_mask, key_padding_mask):
         """
         x: (B,S,D)
         q_mask: (B,S) 1 where token is a query, 0 where not
@@ -278,8 +313,7 @@ class GroupedQAttentionBlock(nn.Module):
         # Get the shape of the input and make valid q, k, and v masks
         B, S, D = x.shape
         device = x.device
-        kv_valid = key_padding_mask if key_padding_mask is not None else torch.ones(B, S, device=device)
-        q_valid = q_mask * kv_valid
+        q_valid = q_mask * key_padding_mask
 
         # Pre-norm
         x_norm = self.norm_attn(x)   # (B,S,D)
@@ -297,7 +331,7 @@ class GroupedQAttentionBlock(nn.Module):
 
         # ---- RoPE positions ----
         # get the positions of the valid tokens for q
-        trimmed_pos = (kv_valid.cumsum(dim=1) - 1).clamp_min(0)                                  # (B,S)
+        trimmed_pos = (key_padding_mask.cumsum(dim=1) - 1).clamp_min(0)                                  # (B,S)
         q_pos = trimmed_pos.gather(1, q_idx_map)                                                    # (B,Q_max)
         
         # get the positions of the valid tokens for k and v and apply RoPE
@@ -309,9 +343,12 @@ class GroupedQAttentionBlock(nn.Module):
         if self.group > 1:
             k = k.repeat_interleave(self.group, dim=1)       # (B,H,S,Dh)
             v = v.repeat_interleave(self.group, dim=1)       # (B,H,S,Dh)
+        
+        # ---- make the query key padding mask ----
+        qk_pad_mask = make_query_key_padding_mask(q_pad_mask, key_padding_mask)
 
         # ---- SDPA (single fused call, no loops) ----
-        attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=self.attn_dropout if self.training else 0.0, is_causal=False)  # (B,H,Q,Dh)
+        attn_out = F.scaled_dot_product_attention(q, k, v, dropout_p=self.attn_dropout if self.training else 0.0, is_causal=False)  # (B,H,Q,Dh)
 
         # zero out padded Q rows
         attn_out = attn_out.masked_fill(~q_pad_mask[:, None, :, None], 0)
@@ -348,13 +385,8 @@ class IdeaEncoder(nn.Module):
         if self.shared_embedding:
             cfg.vocab_size = 1
             
-        # If we don't have a custom mask, use the flash attention 2 implementation
-        if self.custom_mask is None:
-            cfg.attn_implementation = "flash_attention_2"
-                    
-        # Otherwise, use the SDPA implementation
-        else:
-            cfg.attn_implementation = "sdpa"
+        # Set the attention implementation to SDPA
+        cfg.attn_implementation = "sdpa"
         
         # Initialize the backbone model and the final layer
         self.backbone = LlamaModel(cfg)
@@ -387,25 +419,24 @@ class IdeaEncoder(nn.Module):
         # Otherwise, pass the tokens through the backbone
         else:
             x = self.backbone(input_ids = tokens, attention_mask = attn_mask).last_hidden_state
-            
+        
         # Pass the output through the final layer
-        x, pad_mask, lengths = self.final_layer(x, query_indices, attn_mask)
+        x, pad_mask, lengths = self.final_layer(x, query_indices, attn_mask, key_padding_mask)
         return x, pad_mask, lengths
     
 
 class IdeaRVQ(nn.Module):
-    def __init__(self, dim: int, codebook_size: int, num_quantizers: int, decay: float = 0.99, eps: float = 1e-5):
+    def __init__(self, dim, cfg):
         super().__init__()
-        # Initialize the hyperparameters
         self.dim = dim
-        self.codebook_size = codebook_size
-        self.num_quantizers = num_quantizers
-        self.decay = decay
-        self.eps = eps
+        self.codebook_size = cfg.codebook_size
+        self.num_quantizers = cfg.num_quantizers
+        self.decay = cfg.decay
+        self.eps = cfg.eps
 
         # Stack M independent codebooks: (M, K, D)
-        self.embeddings = nn.Parameter(torch.randn(num_quantizers, codebook_size, dim) / dim**0.5, requires_grad=False)
-        self.register_buffer("ema_cluster_size", torch.zeros(num_quantizers, codebook_size))
+        self.embeddings = nn.Parameter(torch.randn(self.num_quantizers, self.codebook_size, self.dim) / self.dim**0.5, requires_grad=False)
+        self.register_buffer("ema_cluster_size", torch.zeros(self.num_quantizers, self.codebook_size))
         self.register_buffer("ema_codebook", self.embeddings.data.clone())
 
 
@@ -441,6 +472,23 @@ class IdeaRVQ(nn.Module):
                 cluster_size = (self.ema_cluster_size[level] + self.eps) / (n + self.codebook_size * self.eps) * n
                 self.embeddings.data[level] = self.ema_codebook[level] / cluster_size.unsqueeze(1)
 
+
+    def _reset_unused_embeddings(self, threshold: float):
+        """
+        Reset the unused embeddings to the weighted mean of the codebook.
+        
+        Inputs:
+            threshold: float, the percent threshold for restting the embeddings
+        """
+        for i in range(self.num_quantizers):
+            # get the cluster size
+            cluster_size = self.ema_cluster_size[i]
+            # get the weighted mean of the codebook
+            weighted_mean = (self.ema_codebook[i] * cluster_size).sum(dim=0) / cluster_size.sum()
+
+            # Add some noise to the weighted mean 
+            noise = torch.randn_like(weighted_mean) * self.eps
+            
 
     def forward(self, z_e: torch.Tensor, qpad_mask: torch.Tensor):
         # get the shape of the input, flatten it, and get the residual
@@ -510,23 +558,25 @@ class IdeaCodebook(nn.Module):
         self.share_embedding = share_embedding
         self.linear_bias = linear_bias
         
-        # Get the hidden size
+        # Get the hidden size and assert they are all the same
         self.hidden_size = self.encoder_cfg.hidden_size
+        # assert self.hidden_size == self.quantizer_cfg.dim
+        # assert self.hidden_size == self.decoder_cfg.hidden_size
         
         # If the embedding is shared, initialize it, otherwise, make it none
         if self.share_embedding:
-            self.embedding = nn.Embedding(self.encoder_cfg.vocab_size, self.encoder_cfg.hidden_size)
+            self.embedding = nn.Embedding(self.encoder_cfg.vocab_size, self.hidden_size)
         else:
             self.embedding = None
 
         # Initialize the encoder, quantizer, and decoder
         self.encoder = IdeaEncoder(self.encoder_cfg, self.encoder_mask, self.linear_bias, self.share_embedding)
-        # self.quantizer = IdeaRVQ(self.hidden_size, self.quantizer_cfg)
+        self.quantizer = IdeaRVQ(self.hidden_size, self.quantizer_cfg)
         # self.decoder = IdeaDecoder(self.decoder_cfg, self.decoder_mask, self.linear_bias) # need to pass in embedding if shared
         
-        # Initialize the final projection and logit scale
-        self.linear_proj = nn.Linear(self.hidden_size, self.encoder_cfg.vocab_size, bias=False)
-        self.register_buffer("logit_scale", torch.tensor(self.hidden_size ** -0.5))
+        # # Initialize the final projection and logit scale
+        # self.linear_proj = nn.Linear(self.hidden_size, self.encoder_cfg.vocab_size, bias=self.linear_bias)
+        # self.register_buffer("logit_scale", torch.tensor(self.hidden_size ** -0.5))
         
 
     def forward(self, tokens, tokens_key_padding_mask):
@@ -539,12 +589,12 @@ class IdeaCodebook(nn.Module):
             tokens = self.embedding(tokens)
             
         # Pass the encoding tokens, query indices, and padding mask through the encoder
-        compressed, qpad_mask = self.encoder(encoding_tokens, q_indices, padding_mask)
+        compressed, qpad_mask, lengths = self.encoder(encoding_tokens, q_indices, padding_mask)
 
-        raise NotImplementedError("Quantization not implemented")
         # Quantize the compressed embeddings with your quantizer
         quantized, indices, commitment_loss = self.quantizer(compressed, qpad_mask)
 
+        raise NotImplementedError("Decoder not implemented")
         # Decode your output
         decoded = self.decoder(tokens, quantized, tokens_key_padding_mask, qpad_mask)
 
